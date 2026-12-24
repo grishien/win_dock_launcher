@@ -1,4 +1,4 @@
-#![cfg_attr(not(test), windows_subsystem = "windows")]
+﻿#![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod config;
 mod shell;
@@ -7,10 +7,10 @@ use std::ffi::{c_void, OsString};
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
-use windows::core::{w, PCWSTR};
+use windows::core::{w, Ref, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT,
-    POINT, RECT, WPARAM,
+    POINT, POINTL, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     AlphaBlend, BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC,
@@ -20,8 +20,16 @@ use windows::Win32::Graphics::Gdi::{
     DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_NORMAL, HBRUSH, HFONT,
     HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{
+    CoInitializeEx, CoUninitialize, IDataObject, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL,
+    COINIT_APARTMENTTHREADED,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Ole::{
+    OleInitialize, OleUninitialize, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop, CF_HDROP,
+    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, IDropTarget, IDropTarget_Impl,
+};
+use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -192,32 +200,19 @@ impl AppState {
         if let Err(error) = config::save(&self.config_path, &items) {
             show_error(
                 Some(self.hwnd),
-                &format!("Не удалось сохранить конфиг:\n{error}"),
+                &format!("РќРµ СѓРґР°Р»РѕСЃСЊ СЃРѕС…СЂР°РЅРёС‚СЊ РєРѕРЅС„РёРі:\n{error}"),
             );
         }
     }
 
     unsafe fn on_drop(&mut self, wparam: WPARAM) {
         let hdrop = HDROP(wparam.0 as *mut c_void);
-        let count = DragQueryFileW(hdrop, u32::MAX, None);
-        let mut paths = Vec::new();
-        for index in 0..count {
-            let length = DragQueryFileW(hdrop, index, None) as usize;
-            if length == 0 {
-                continue;
-            }
-            let mut buffer = vec![0u16; length + 1];
-            let copied = DragQueryFileW(hdrop, index, Some(&mut buffer[..length + 1])) as usize;
-            if copied == 0 {
-                continue;
-            }
-            let path = OsString::from_wide(&buffer[..copied])
-                .to_string_lossy()
-                .into_owned();
-            paths.push(path);
-        }
+        let paths = hdrop_paths(hdrop);
         DragFinish(hdrop);
+        self.add_paths(paths);
+    }
 
+    unsafe fn add_paths(&mut self, paths: Vec<String>) {
         if paths.is_empty() {
             return;
         }
@@ -264,7 +259,7 @@ impl AppState {
 
         if self.entries.is_empty() {
             SelectObject(mem_dc, HGDIOBJ(self.hint_font.0));
-            let mut text: Vec<u16> = "Перетащите файл".encode_utf16().collect();
+            let mut text: Vec<u16> = "РџРµСЂРµС‚Р°С‰РёС‚Рµ С„Р°Р№Р»".encode_utf16().collect();
             let mut text_rect = rect;
             DrawTextW(
                 mem_dc,
@@ -407,6 +402,116 @@ fn mouse_pos(lparam: LPARAM) -> (i32, i32) {
     (x, y)
 }
 
+fn hdrop_format() -> FORMATETC {
+    FORMATETC {
+        cfFormat: CF_HDROP.0,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    }
+}
+
+unsafe fn hdrop_paths(hdrop: HDROP) -> Vec<String> {
+    let count = DragQueryFileW(hdrop, u32::MAX, None);
+    let mut paths = Vec::new();
+    for index in 0..count {
+        let length = DragQueryFileW(hdrop, index, None) as usize;
+        if length == 0 {
+            continue;
+        }
+        let mut buffer = vec![0u16; length + 1];
+        let copied = DragQueryFileW(hdrop, index, Some(&mut buffer[..length + 1])) as usize;
+        if copied == 0 {
+            continue;
+        }
+        let path = OsString::from_wide(&buffer[..copied])
+            .to_string_lossy()
+            .into_owned();
+        paths.push(path);
+    }
+    paths
+}
+
+#[windows::core::implement(IDropTarget)]
+struct FileDropTarget {
+    hwnd: isize,
+}
+
+impl IDropTarget_Impl for FileDropTarget_Impl {
+    fn DragEnter(
+        &self,
+        pdataobj: Ref<'_, IDataObject>,
+        _grfkeystate: MODIFIERKEYS_FLAGS,
+        _pt: &POINTL,
+        pdweffect: *mut DROPEFFECT,
+    ) -> windows::core::Result<()> {
+        let format = hdrop_format();
+        let accepted = match pdataobj.as_ref() {
+            Some(data) => unsafe { data.QueryGetData(&format).0 >= 0 },
+            None => false,
+        };
+        unsafe {
+            *pdweffect = if accepted {
+                DROPEFFECT_COPY
+            } else {
+                DROPEFFECT_NONE
+            };
+        }
+        Ok(())
+    }
+
+    fn DragOver(
+        &self,
+        _grfkeystate: MODIFIERKEYS_FLAGS,
+        _pt: &POINTL,
+        pdweffect: *mut DROPEFFECT,
+    ) -> windows::core::Result<()> {
+        unsafe {
+            *pdweffect = DROPEFFECT_COPY;
+        }
+        Ok(())
+    }
+
+    fn DragLeave(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn Drop(
+        &self,
+        pdataobj: Ref<'_, IDataObject>,
+        _grfkeystate: MODIFIERKEYS_FLAGS,
+        _pt: &POINTL,
+        pdweffect: *mut DROPEFFECT,
+    ) -> windows::core::Result<()> {
+        unsafe {
+            *pdweffect = DROPEFFECT_NONE;
+            let data = match pdataobj.as_ref() {
+                Some(data) => data,
+                None => return Ok(()),
+            };
+            let format = hdrop_format();
+            let mut medium = match data.GetData(&format) {
+                Ok(medium) => medium,
+                Err(_) => return Ok(()),
+            };
+            let hdrop = HDROP(medium.u.hGlobal.0);
+            let paths = hdrop_paths(hdrop);
+            ReleaseStgMedium(&mut medium);
+            if paths.is_empty() {
+                return Ok(());
+            }
+            *pdweffect = DROPEFFECT_COPY;
+            let hwnd = HWND(self.hwnd as *mut c_void);
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
+            if !ptr.is_null() {
+                (*ptr).add_paths(paths);
+            }
+        }
+        Ok(())
+    }
+}
+
 fn primary_work_area() -> RECT {
     let mut rect = RECT::default();
     unsafe {
@@ -444,9 +549,9 @@ unsafe fn show_icon_menu(
         Ok(menu) => menu,
         Err(_) => return,
     };
-    let _ = AppendMenuW(menu, MF_STRING, MENU_DELETE, w!("Удалить"));
-    let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN_FOLDER, w!("Открыть папку"));
-    let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT, w!("Выход"));
+    let _ = AppendMenuW(menu, MF_STRING, MENU_DELETE, w!("РЈРґР°Р»РёС‚СЊ"));
+    let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN_FOLDER, w!("РћС‚РєСЂС‹С‚СЊ РїР°РїРєСѓ"));
+    let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT, w!("Р’С‹С…РѕРґ"));
 
     let mut point = POINT {
         x: client_x,
@@ -559,6 +664,7 @@ unsafe extern "system" fn wndproc(
                 }
                 WM_ERASEBKGND => return LRESULT(1),
                 WM_DESTROY => {
+                    let _ = RevokeDragDrop(hwnd);
                     let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID);
                     PostQuitMessage(0);
                     return LRESULT(0);
@@ -584,7 +690,7 @@ unsafe fn run() -> Result<(), String> {
     let dpi = GetDpiForSystem().max(96);
 
     let mutex = CreateMutexW(None, true, MUTEX_NAME)
-        .map_err(|e| format!("Не удалось создать мьютекс: {e}"))?;
+        .map_err(|e| format!("РќРµ СѓРґР°Р»РѕСЃСЊ СЃРѕР·РґР°С‚СЊ РјСЊСЋС‚РµРєСЃ: {e}"))?;
     if GetLastError() == ERROR_ALREADY_EXISTS {
         let _ = CloseHandle(mutex);
         return Ok(());
@@ -595,11 +701,12 @@ unsafe fn run() -> Result<(), String> {
 
     let com_result = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     let com_initialized = com_result.0 >= 0;
+    let ole_initialized = OleInitialize(None).is_ok();
 
-    let instance = GetModuleHandleW(None).map_err(|e| format!("Не удалось получить HINSTANCE: {e}"))?;
+    let instance = GetModuleHandleW(None).map_err(|e| format!("РќРµ СѓРґР°Р»РѕСЃСЊ РїРѕР»СѓС‡РёС‚СЊ HINSTANCE: {e}"))?;
     let hinstance = HINSTANCE(instance.0);
 
-    let cursor = LoadCursorW(None, IDC_ARROW).map_err(|e| format!("Не удалось загрузить курсор: {e}"))?;
+    let cursor = LoadCursorW(None, IDC_ARROW).map_err(|e| format!("РќРµ СѓРґР°Р»РѕСЃСЊ Р·Р°РіСЂСѓР·РёС‚СЊ РєСѓСЂСЃРѕСЂ: {e}"))?;
     let window_class = WNDCLASSW {
         style: CS_HREDRAW | CS_VREDRAW,
         lpfnWndProc: Some(wndproc),
@@ -614,7 +721,7 @@ unsafe fn run() -> Result<(), String> {
     };
     if RegisterClassW(&window_class) == 0 {
         return Err(format!(
-            "Не удалось зарегистрировать класс окна: {}",
+            "РќРµ СѓРґР°Р»РѕСЃСЊ Р·Р°СЂРµРіРёСЃС‚СЂРёСЂРѕРІР°С‚СЊ РєР»Р°СЃСЃ РѕРєРЅР°: {}",
             GetLastError().0
         ));
     }
@@ -637,9 +744,15 @@ unsafe fn run() -> Result<(), String> {
         Some(hinstance),
         Some(state_ptr),
     )
-    .map_err(|e| format!("Не удалось создать окно: {e}"))?;
+    .map_err(|e| format!("РќРµ СѓРґР°Р»РѕСЃСЊ СЃРѕР·РґР°С‚СЊ РѕРєРЅРѕ: {e}"))?;
 
     DragAcceptFiles(hwnd, true);
+
+    let drop_target: IDropTarget = FileDropTarget {
+        hwnd: hwnd.0 as isize,
+    }
+    .into();
+    let _ = RegisterDragDrop(hwnd, &drop_target);
 
     if let Err(error) = RegisterHotKey(
         Some(hwnd),
@@ -649,7 +762,7 @@ unsafe fn run() -> Result<(), String> {
     ) {
         show_error(
             Some(hwnd),
-            &format!("Не удалось зарегистрировать хоткей Ctrl+F10: {error}"),
+            &format!("РќРµ СѓРґР°Р»РѕСЃСЊ Р·Р°СЂРµРіРёСЃС‚СЂРёСЂРѕРІР°С‚СЊ С…РѕС‚РєРµР№ Ctrl+F10: {error}"),
         );
         let _ = DestroyWindow(hwnd);
     } else {
@@ -665,6 +778,10 @@ unsafe fn run() -> Result<(), String> {
     }
 
     drop(state);
+    drop(drop_target);
+    if ole_initialized {
+        OleUninitialize();
+    }
     if com_initialized {
         CoUninitialize();
     }
